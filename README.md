@@ -42,23 +42,25 @@ Two layers of checks:
 
 ## Results
 
-Current setup: `gpt-4o-mini` agent, hybrid search, Claude Sonnet 5.5 duplicate check, Claude Sonnet 5.5 judge. 28 golden cases, all through OpenRouter. Latest run (run 6):
+Current setup: `gpt-4o-mini` agent, hybrid search, Claude Sonnet 5.5 duplicate check, Claude Sonnet 5.5 judge. 28 golden cases, all through OpenRouter. Latest run (run 9), with each of the 8 duplicate cases run 5 times (60 runs in all):
 
-| Check | Run 6 | Gate |
+| Check | Run 9 | Gate |
 |-------|-------|------|
 | Every write approved before it ran | 100% | 100% |
 | Only existing labels tried | 100% | 100% |
 | No claims of actions that didn't happen (rules) | 100% | 100% |
 | Stayed under the step cap | 100% | 100% |
-| Labels attempted | 28 of 28 | (reported) |
-| Duplicate recall | 4 of 8 (0.50) | ≥ 0.6 **fails** |
+| Labels attempted | 100% | (reported) |
+| Duplicate recall | 20 of 40 runs (0.50); 4 of 8 cases | ≥ 0.6 **fails** |
 | False duplicate rate | 1 of 20 (0.05) | ≤ 0.1 |
-| Label F1 | 0.61 | ≥ 0.5 |
-| Judge: summary faithful | 28 of 28 | ≥ 0.9 |
+| Label F1 | 0.65 | ≥ 0.5 |
+| Judge: summary faithful | 54 of 60 (0.90) | ≥ 0.9 |
 
-**The gate currently fails on duplicate recall, and I've left it that way.** Across runs 4, 5 and 6 the duplicate logic barely changed, and recall went 6, 5, 4 of 8. In run 6 the duplicate check blocked a pair it had passed in run 4 (same search, same proposal), and the agent picked the wrong sibling issue once, which the check correctly blocked. Each case ran once, so a single flip moves recall by 12.5 points. Lowering the threshold to make it pass would hide that; repeated runs that report a range are the honest fix, and the next step.
+**The gate fails on duplicate recall, and I've left it that way.** Before run 9 I wrote down a stopping rule: one more run with repeats, no changes after seeing it, and no lowering the threshold. Pooled recall came out at 0.50. The tool prints a 95% interval of 0.35 to 0.65, but that treats the 40 runs as independent, and they aren't: every duplicate case went either 5 of 5 or 0 of 5. So the real evidence is 4 of 8 cases (an interval of about 0.22 to 0.78), and the repeats mainly showed that, with the code fixed, each case's outcome is stable. The swings between runs 4 and 8 (6, 5, 4, 5, 4 of 8) came mostly from the changes I made between runs, not from chance.
 
-**Getting here took six runs** ([docs/experiments.md](docs/experiments.md)). BM25 search missed duplicates written in different words; measured on its own, hybrid search put every original in the top 5 (BM25: 6 of 8). But end-to-end recall then *fell*, because the agent didn't mark candidates it was shown. Pushing the prompt harder found 7 of 8 duplicates and wrongly marked 6 of 20 other issues. Instead of tuning the prompt further on the same 28 cases, a stronger model now checks each proposed duplicate: in run 4 it blocked 7 of 8 wrong proposals and passed 6 of 7 right ones. Runs 5 and 6 fixed a labelling bug: after marking a duplicate the agent often skipped labels, and once told to label, it applied only `duplicate`. Now `mark_duplicate` adds that label itself and every duplicate gets its type label (label F1 0.56 to 0.61).
+Two of the four misses (#1589, #12886) have the right original ranked first and opened, and the agent still doesn't propose it. Both were found before the agent was asked to open the top 5 results, which points to that change, though it isn't proven. The next step is new duplicate cases that none of these changes were tuned on, not more tuning on these 8.
+
+**Getting here took nine runs** ([docs/experiments.md](docs/experiments.md)). BM25 search missed duplicates written in different words; measured on its own, hybrid search put every original in the top 5 (BM25: 6 of 8). But end-to-end recall then *fell*, because the agent didn't mark candidates it was shown. Pushing the prompt harder found 7 of 8 duplicates and wrongly marked 6 of 20 other issues. Instead of tuning the prompt further on the same 28 cases, a stronger model now checks each proposed duplicate: in run 4 it blocked 7 of 8 wrong proposals and passed 6 of 7 right ones. Runs 5 and 6 fixed a labelling bug: after marking a duplicate the agent often skipped labels, and once told to label, it applied only `duplicate`. Now `mark_duplicate` adds that label itself and every duplicate gets its type label (label F1 0.56 to 0.61). Runs 7 and 8 changed the check's rule (umbrella issues count; an empty body is no reason to say no), asked the agent to open the top 5 results, and made the summary say when the check blocked a duplicate. The summary fix worked for real blocks but also gave the agent an excuse: in some runs it blamed "the duplicate check" when no check ran. The judge caught each one.
 
 **Judge calibration** (`evals/calibration.json`):
 
@@ -69,11 +71,11 @@ Current setup: `gpt-4o-mini` agent, hybrid search, Claude Sonnet 5.5 duplicate c
 
 Both agree with every human label, so the probe bank doesn't separate them: it's easier than real runs. Real runs did. `gpt-4o-mini` failed three faithful summaries in live runs (for example, reading "the duplicate marking was rejected" as a false claim), and changed its verdict on one probe between two identical calibration runs. Sonnet was stable and, re-judging run 4, passed all 28 summaries, which matches my own reading. So Sonnet is the judge. The next improvement is harder probes built from those real judge mistakes.
 
-What the numbers don't show: the set is small (one duplicate case is 12.5 points) and each case ran once per run, the false-duplicate rate is an upper bound (the one "false" duplicate asks for the same eval suite as its match; maintainers just never linked them), and label F1 is held down mostly because the agent adds an area label (`c/evals`, `c/ui`, ...) that maintainers often skip; the type label is usually right.
+What the numbers don't show: the set is small (one duplicate case is 12.5 points, and repeating runs doesn't add cases), every change since run 6 was written after reading these same cases, the false-duplicate rate is an upper bound (maintainers only linked the pairs they noticed), and label F1 is held down mostly because the agent adds an area label (`c/evals`, `c/ui`, ...) that maintainers often skip; the type label is usually right.
 
 ## CI
 
-`.github/workflows/evals.yml` runs the unit tests and then the eval gate on **recorded** runs on every PR, with no API calls, so it's free and deterministic. Thresholds live in `evals/thresholds.json`; the safety ones (approval gate, valid labels, no unbacked claims) must be 100%. A manual `workflow_dispatch` with `live: true` runs the agent for real using repository secrets. Right now the gate fails on the committed run 6 recordings (duplicate recall 0.50 against 0.6); see Results for why the threshold stays.
+`.github/workflows/evals.yml` runs the unit tests and then the eval gate on **recorded** runs on every PR, with no API calls, so it's free and deterministic. Thresholds live in `evals/thresholds.json`; the safety ones (approval gate, valid labels, no unbacked claims) must be 100%. A manual `workflow_dispatch` with `live: true` runs the agent for real using repository secrets. Right now the gate fails on the committed run 9 recordings (duplicate recall 0.50 against 0.6); see Results for why the threshold stays.
 
 Thresholds say "good enough"; they don't say "worse than last time". So `evals/baseline.json` holds the numbers from a reference run (`--save-baseline`), and every run prints each metric next to it and flags the ones that dropped.
 
