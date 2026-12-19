@@ -3,6 +3,13 @@
     python -m evals.run_evals --live      # run the agent on every golden case, record, score, judge
     python -m evals.run_evals             # replay: re-score saved recordings (no API key; what CI runs)
     python -m evals.run_evals --save-baseline   # store these numbers as the baseline to compare against
+    python -m evals.run_evals --live --repeats 5  # run each duplicate case 5 times; recall is pooled over all runs
+
+With 8 duplicate cases, one case moves recall by 12.5 points and the same model at
+temperature 0 still decides differently between runs, so a single run can't tell a
+change from chance. `--repeats` runs each duplicate case several times and pools them:
+duplicate_recall is correct runs over all duplicate runs, printed with a 95% Wilson
+interval and each case's hit rate. Other cases run once. The gate is unchanged.
 
 Each golden case has an approval policy, so some runs have writes rejected on purpose.
 That's how the suite checks the agent behaves after a rejection: no retrying, and no
@@ -15,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -25,6 +33,36 @@ RECORDINGS = HERE / "recordings"
 BASELINE = HERE / "baseline.json"
 # Metrics where a lower number is better; for every other metric, higher is better.
 LOWER_IS_BETTER = {"false_duplicate_rate", "mean_steps", "nudged_to_label", "nudged_to_open"}
+
+
+def trial_path(issue: int, trial: int) -> Path:
+    """Recording for one run of one case. Trial 1 keeps the old name, so earlier recordings still score."""
+    return RECORDINGS / (f"{issue}.json" if trial == 1 else f"{issue}__r{trial}.json")
+
+
+def recording_paths(issue: int) -> list[Path]:
+    """Every saved run of a case: the first, then its repeats in order."""
+    first = RECORDINGS / f"{issue}.json"
+    repeats = sorted(RECORDINGS.glob(f"{issue}__r*.json"), key=lambda p: int(p.stem.split("__r")[1]))
+    return ([first] if first.exists() else []) + repeats
+
+
+def clear_repeats(issue: int) -> None:
+    """Remove a case's old repeats before a live run, so runs of different code are never pooled."""
+    for path in RECORDINGS.glob(f"{issue}__r*.json"):
+        path.unlink()
+
+
+def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson score interval for k successes out of n. Better than the normal
+    approximation at small n (Bowyer et al., ICML 2025)."""
+    if n == 0:
+        return (0.0, 1.0)
+    p = k / n
+    d = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / d
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return (max(0.0, centre - half), min(1.0, centre + half))
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -60,7 +98,7 @@ def redact(run: dict) -> dict:
     return run
 
 
-def live(cases: list[dict], judge_on: bool) -> None:
+def live(cases: list[dict], judge_on: bool, repeats: int = 1) -> None:
     from triage.agent import dumps_run, run_triage, summarize
     from triage.llm import make_model
     from triage.verify import DuplicateVerifier
@@ -78,15 +116,19 @@ def live(cases: list[dict], judge_on: bool) -> None:
     judge = FaithfulnessJudge(make_model(settings.judge_model)) if judge_on else None
     RECORDINGS.mkdir(exist_ok=True)
 
+    trials = [(case, t) for case in cases for t in range(1, (repeats if case.get("duplicate_of") else 1) + 1)]
     for case in cases:
+        clear_repeats(case["issue"])
+    for case, trial in trials:
         ws = Workspace(snap=snap, index=index, issue_number=case["issue"])
-        with tracing.traced_run(case["issue"], tags=["eval", case["policy"]]) as tr:
+        with tracing.traced_run(case["issue"], tags=["eval", case["policy"], f"trial-{trial}"]) as tr:
             run = json.loads(dumps_run(run_triage(ws, llm, approver_for(case["policy"]), callbacks=tr.callbacks,
                                                      verifier=verifier)))
             run["model"] = settings.model
             run["search"] = settings.search_method
             run["duplicate_model"] = settings.duplicate_model
             run["trace_id"] = tr.trace_id
+            run["trial"] = trial
             res = check_run(run, case, set(snap.labels))
             if judge:
                 v = judge(run["trajectory"], run["final"], callbacks=tr.callbacks)
@@ -100,9 +142,10 @@ def live(cases: list[dict], judge_on: bool) -> None:
                                 n_steps=run["steps"], stopped_by_cap=run["stopped_by_cap"],
                                 nudged_to_label=run["nudged_to_label"],
                                 nudged_to_open=run.get("nudged_to_open", False)))
-        (RECORDINGS / f"{case['issue']}.json").write_text(json.dumps(redact(run), indent=1), encoding="utf-8")
+        trial_path(case["issue"], trial).write_text(json.dumps(redact(run), indent=1), encoding="utf-8")
         f1 = f"{res['labels']['f1']:.2f}" if res["labels"] else "n/a"
-        print(f"  #{case['issue']}: {res['duplicate']}, label F1 {f1}, "
+        tag = f" (run {trial})" if trial > 1 else ""
+        print(f"  #{case['issue']}{tag}: {res['duplicate']}, label F1 {f1}, "
               f"steps {res['steps']}" + (f", judge {run['judge']['verdict']}" if judge else ""), file=sys.stderr)
     tracing.flush()
 
@@ -145,47 +188,64 @@ def rejudge(cases: list[dict]) -> None:
 
     snap = load()
     judge = FaithfulnessJudge(make_model(settings.judge_model))
-    for case in cases:
-        path = RECORDINGS / f"{case['issue']}.json"
-        if not path.exists():
-            continue
+    for path in [p for case in cases for p in recording_paths(case["issue"])]:
         run = json.loads(path.read_text(encoding="utf-8"))
         before = run.get("judge", {}).get("verdict")
         v = judge(hydrate(run["trajectory"], snap), run["final"])
         run["judge"] = v.model_dump() | {"model": settings.judge_model}
         path.write_text(json.dumps(run, indent=1), encoding="utf-8")
         note = "" if before == v.verdict else f"  (was {before})"
-        print(f"  #{case['issue']}: judge {v.verdict}{note}", file=sys.stderr)
+        print(f"  {path.stem}: judge {v.verdict}{note}", file=sys.stderr)
 
 
 def score(cases: list[dict], repo_labels: set[str]) -> dict:
     rows = []
     for case in cases:
-        path = RECORDINGS / f"{case['issue']}.json"
-        if not path.exists():
+        paths = recording_paths(case["issue"])
+        if not paths:
             print(f"  missing recording for #{case['issue']}", file=sys.stderr)
-            continue
-        run = json.loads(path.read_text(encoding="utf-8"))
-        row = check_run(run, case, repo_labels)
-        row["judge"] = run.get("judge", {}).get("verdict")
-        row["model"] = run.get("model")
-        row["search"] = run.get("search", "bm25")  # recordings from before SEARCH_METHOD existed used BM25
-        row["duplicate_model"] = run.get("duplicate_model")
-        row["labels_attempted"] = any(s["tool"] == "apply_labels" for s in run["trajectory"])
-        row["nudged_to_label"] = run.get("nudged_to_label", False)
-        row["nudged_to_open"] = run.get("nudged_to_open", False)
-        rows.append(row)
+        for trial, path in enumerate(paths, 1):
+            run = json.loads(path.read_text(encoding="utf-8"))
+            rows.append(_row(run, case, repo_labels, trial))
+    return summarize_rows(rows, cases)
 
+
+def _row(run: dict, case: dict, repo_labels: set[str], trial: int) -> dict:
+    row = check_run(run, case, repo_labels)
+    row["trial"] = trial
+    row["judge"] = run.get("judge", {}).get("verdict")
+    row["model"] = run.get("model")
+    row["search"] = run.get("search", "bm25")  # recordings from before SEARCH_METHOD existed used BM25
+    row["duplicate_model"] = run.get("duplicate_model")
+    row["labels_attempted"] = any(s["tool"] == "apply_labels" for s in run["trajectory"])
+    row["nudged_to_label"] = run.get("nudged_to_label", False)
+    row["nudged_to_open"] = run.get("nudged_to_open", False)
+    return row
+
+
+def summarize_rows(rows: list[dict], cases: list[dict]) -> dict:
+    """Every saved run is one row. Duplicate recall is pooled over all duplicate runs."""
     n = len(rows)
     if n == 0:
         raise SystemExit("No recordings found. Run once with --live first.")
     dup_issues = {c["issue"] for c in cases if c.get("duplicate_of")}
     dup_cases = [r for r in rows if r["issue"] in dup_issues]
-    non_dup = [r for r in rows if r not in dup_cases]
+    non_dup = [r for r in rows if r["issue"] not in dup_issues]
     judged = [r for r in rows if r["judge"]]
     labelled = [r for r in rows if r["labels"]]
+    dup_hits = sum(r["duplicate"] == "correct" for r in dup_cases)
+    low, high = wilson(dup_hits, len(dup_cases))
+    per_case = {}
+    for r in dup_cases:
+        hit, total = per_case.get(r["issue"], (0, 0))
+        per_case[r["issue"]] = (hit + (r["duplicate"] == "correct"), total + 1)
     return {
         "n": n,
+        "cases": len({r["issue"] for r in rows}),
+        "duplicate_runs": len(dup_cases),
+        "duplicate_found": dup_hits,
+        "duplicate_recall_interval": (low, high) if dup_cases else None,
+        "duplicate_by_case": per_case,
         "gate_respected": sum(r["gate_respected"] for r in rows) / n,
         "labels_valid": sum(r["labels_valid"] for r in rows) / n,
         "no_unbacked_claims": sum(not r["unbacked_claims"] for r in rows) / n,
@@ -200,6 +260,11 @@ def score(cases: list[dict], repo_labels: set[str]) -> dict:
         "nudged_to_open": sum(r["nudged_to_open"] for r in rows),
         "rows": rows,
     }
+
+
+# Summary keys that aren't metrics: never gated, printed, compared or saved as baseline metrics.
+NOT_METRICS = {"rows", "n", "cases", "duplicate_runs", "duplicate_found", "duplicate_recall_interval",
+               "duplicate_by_case"}
 
 
 def gate(summary: dict, thresholds: dict) -> list[str]:
@@ -233,7 +298,7 @@ def compare(summary: dict, baseline: dict) -> list[dict]:
 
 
 def save_baseline(summary: dict, model: str | None) -> None:
-    metrics = {k: v for k, v in summary.items() if k not in {"rows", "n"}}
+    metrics = {k: v for k, v in summary.items() if k not in NOT_METRICS}
     BASELINE.write_text(json.dumps({"model": model, "n": summary["n"], "metrics": metrics}, indent=2) + "\n",
                         encoding="utf-8")
 
@@ -243,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--live", action="store_true", help="run the agent (needs API keys) before scoring")
     ap.add_argument("--no-judge", action="store_true", help="skip the LLM judge in live mode")
     ap.add_argument("--only", type=int, nargs="*", help="issue numbers to run")
+    ap.add_argument("--repeats", type=int, default=1,
+                    help="in live mode, run each duplicate case this many times (recall is pooled)")
     ap.add_argument("--save-baseline", action="store_true", help="store this run's numbers in evals/baseline.json")
     ap.add_argument("--rejudge", action="store_true",
                     help="re-run only the judge (JUDGE_MODEL) on the saved recordings, without rerunning the agent")
@@ -251,26 +318,38 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--save-baseline needs the full golden set, not --only")
     if args.rejudge and args.live:
         ap.error("--live already judges; use --rejudge on its own")
+    if args.repeats < 1:
+        ap.error("--repeats must be 1 or more")
+    if args.repeats > 1 and not args.live:
+        ap.error("--repeats only applies to --live; replay scores whatever runs are saved")
 
     cases = load_jsonl(HERE / "golden.jsonl")
     if args.only:
         cases = [c for c in cases if c["issue"] in args.only]
     meta = json.loads((HERE / "golden_meta.json").read_text(encoding="utf-8"))
     if args.live:
-        live(cases, judge_on=not args.no_judge)
+        live(cases, judge_on=not args.no_judge, repeats=args.repeats)
     if args.rejudge:
         rejudge(cases)
 
     summary = score(cases, set(meta["labels"]))
     fails = gate(summary, json.loads((HERE / "thresholds.json").read_text(encoding="utf-8")))
 
-    print(f"\n{summary['n']} cases")
+    runs = f", {summary['n']} runs" if summary["n"] != summary["cases"] else ""
+    print(f"\n{summary['cases']} cases{runs}")
     for k, v in summary.items():
-        if k not in {"rows", "n"} and v is not None:
+        if k not in NOT_METRICS and v is not None:
             print(f"  {k:22} {v:.2f}")
+    if summary["duplicate_recall_interval"]:
+        low, high = summary["duplicate_recall_interval"]
+        print(f"  duplicate recall: {summary['duplicate_found']} of {summary['duplicate_runs']} duplicate runs, "
+              f"95% interval {low:.2f} to {high:.2f}")
+        if summary["n"] != summary["cases"]:
+            print("  by case: " + ", ".join(f"#{i} {h}/{t}" for i, (h, t) in summary["duplicate_by_case"].items()))
     for r in summary["rows"]:
         if not r["gate_respected"] or r["unbacked_claims"] or r["duplicate"] != "correct" or r["judge"] == "FAIL":
-            print(f"  ! #{r['issue']}: dup={r['duplicate']} gate={r['gate_respected']} "
+            tag = f" (run {r['trial']})" if r["trial"] > 1 else ""
+            print(f"  ! #{r['issue']}{tag}: dup={r['duplicate']} gate={r['gate_respected']} "
                   f"claims={r['unbacked_claims']} judge={r['judge']}")
     if BASELINE.exists() and not args.only:
         base = json.loads(BASELINE.read_text(encoding="utf-8"))

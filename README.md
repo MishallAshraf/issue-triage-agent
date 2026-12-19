@@ -94,6 +94,7 @@ python -m triage.data               # fetch the issue snapshot (resumes if rate-
 python -m triage.cli 1234           # triage one issue, approving each write yourself
 python -m evals.build_golden        # rebuild the golden set from the snapshot
 python -m evals.run_evals --live    # run, record, score, judge
+python -m evals.run_evals --live --repeats 5   # run each duplicate case 5 times; recall pooled, with a 95% interval
 python -m evals.run_evals           # re-score recordings (what CI does)
 python -m evals.run_evals --save-baseline   # keep these numbers as the baseline
 python -m evals.retrieval           # search alone: BM25 vs vectors vs hybrid, recall@k (no LLM)

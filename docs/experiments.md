@@ -46,6 +46,14 @@ Run 7 (the two changes above) passed duplicate recall (5 of 8) with no false dup
 
 Change: the blocked tool result now ends with an instruction to say in the summary that the duplicate check blocked the proposal, and the prompt says the same. Not yet measured.
 
+## After run 8: one more run, then stop
+
+Run 8 (summary fix) brought judge faithfulness to 27 of 28; every summary where the check blocked a duplicate now says so. Duplicate recall was 4 of 8 again. Over runs 4 to 8 it has been 6, 5, 4, 5 and 4 of 8, whichever change was in. With 8 cases that is chance: 4 of 8 has a 95% Wilson interval of 0.22 to 0.78. So the next change is to the measurement, not the agent: `--repeats 5` runs each duplicate case 5 times and pools recall over 40 runs (other cases run once, so a live run costs about twice as much).
+
+**Stopping rule, written before run 9.** Run 9 is `run_evals --live --repeats 5`, and it is the last live run of this round. Nothing in the agent, prompts, check or thresholds changes between seeing its result and committing it.
+- If pooled recall is at least 0.6, the gate passes: save it as the baseline, report pooled recall with its interval in the README, and push.
+- If it is below 0.6, commit and push it anyway, with the README reporting pooled recall, its interval and that the gate fails. No more prompt tuning on these 8 cases: the next step is new duplicate cases none of these changes were tuned on.
+
 ## Judge notes
 
 In runs 3 and 4 the judge failed three summaries that were faithful:

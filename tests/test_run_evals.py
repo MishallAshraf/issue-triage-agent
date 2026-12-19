@@ -101,3 +101,49 @@ def test_hydrate_restores_exactly_what_redact_removed(ws, snap):
     redacted = re_.redact(json.loads(json.dumps(original)))
     assert redacted["trajectory"] != original["trajectory"]
     assert re_.hydrate(redacted["trajectory"], snap) == original["trajectory"]
+
+
+# --- repeated runs: pooled duplicate recall ---
+
+def test_trial_paths_keep_the_old_name_for_the_first_run(tmp_evals):
+    assert re_.trial_path(12, 1).name == "12.json" and re_.trial_path(12, 3).name == "12__r3.json"
+    for t in (1, 2, 10, 3):
+        re_.trial_path(12, t).write_text("{}", encoding="utf-8")
+    assert [p.name for p in re_.recording_paths(12)] == ["12.json", "12__r2.json", "12__r3.json", "12__r10.json"]
+    re_.clear_repeats(12)
+    assert [p.name for p in re_.recording_paths(12)] == ["12.json"]
+
+
+def test_wilson_interval_matches_known_values():
+    low, high = re_.wilson(5, 8)
+    assert round(low, 2) == 0.31 and round(high, 2) == 0.86
+    assert re_.wilson(0, 0) == (0.0, 1.0)
+    low, high = re_.wilson(24, 40)
+    assert round(low, 2) == 0.45 and round(high, 2) == 0.74
+
+
+def test_duplicate_recall_is_pooled_over_repeated_runs(ws, tmp_evals):
+    found = recorded_run(ws, "reject_duplicates")
+    missed = json.loads(json.dumps(found))
+    missed["trajectory"] = [s for s in missed["trajectory"] if s["tool"] != "mark_duplicate"]
+    for trial, run in [(1, found), (2, missed), (3, found)]:
+        re_.trial_path(12, trial).write_text(json.dumps(run), encoding="utf-8")
+    case = {"issue": 12, "expected_labels": ["bug"], "duplicate_of": 10, "policy": "reject_duplicates"}
+    s = re_.score([case], {"bug", "enhancement", "duplicate"})
+    assert s["n"] == 3 and s["cases"] == 1
+    assert s["duplicate_runs"] == 3 and s["duplicate_found"] == 2
+    assert abs(s["duplicate_recall"] - 2 / 3) < 1e-9 and s["duplicate_by_case"] == {12: (2, 3)}
+    assert [r["trial"] for r in s["rows"]] == [1, 2, 3]
+
+
+def test_counts_and_intervals_are_not_saved_as_baseline_metrics(ws, tmp_evals):
+    re_.trial_path(12, 1).write_text(json.dumps(recorded_run(ws, "approve_all")), encoding="utf-8")
+    case = {"issue": 12, "expected_labels": ["bug"], "duplicate_of": 10, "policy": "approve_all"}
+    re_.save_baseline(re_.score([case], {"bug"}), "scripted")
+    metrics = json.loads(re_.BASELINE.read_text(encoding="utf-8"))["metrics"]
+    assert "duplicate_recall" in metrics and not (set(metrics) & re_.NOT_METRICS)
+
+
+def test_repeats_need_live_mode():
+    with pytest.raises(SystemExit):
+        re_.main(["--repeats", "3"])
