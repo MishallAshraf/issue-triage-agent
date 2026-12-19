@@ -245,3 +245,14 @@ def test_the_check_never_sees_the_new_issues_own_labels(snap):
     DuplicateVerifier(Capture())(snap.issues[12], snap.issues[10])
     new_part, earlier_part = seen[0].split("---")
     assert "Labels:" not in new_part and "Labels: bug" in earlier_part
+
+
+# --- summaries must own up to blocked duplicates ---
+
+def test_a_blocked_duplicate_tells_the_agent_to_say_so_in_its_summary(ws):
+    from triage.agent import CHECK_FAILED_NOTE, SYSTEM_PROMPT
+    run = run_triage(ws, ScriptedModel(script=script_mark_duplicate()), lambda p: "approve",
+                     verifier=FakeVerifier(same=False))
+    result = trajectory(run["messages"])[0]["result"]
+    assert result.startswith("Not run: the duplicate check") and result.endswith(CHECK_FAILED_NOTE)
+    assert "duplicate check blocked a mark_duplicate, say so" in SYSTEM_PROMPT

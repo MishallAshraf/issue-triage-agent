@@ -40,6 +40,12 @@ Two changes:
 
 Both were written after reading the failing cases, so the next run on these same 28 cases will flatter them. A fair number needs new duplicate cases the changes were never tuned on.
 
+## After run 7: summaries that hide the duplicate check
+
+Run 7 (the two changes above) passed duplicate recall (5 of 8) with no false duplicates, but judge faithfulness fell to 25 of 28, below the 0.9 gate. In two failures (#17575, #17625) the duplicate check blocked a proposal and the summary said the agent had decided on its own that the issues were different. The judge was right: that hides an action. The third (#1589) is the judge grading the decision ("no duplicates were found" while the original was in the results), which is outside its one question; the judge's rule is left unchanged, and the trace is a candidate for a harder calibration probe.
+
+Change: the blocked tool result now ends with an instruction to say in the summary that the duplicate check blocked the proposal, and the prompt says the same. Not yet measured.
+
 ## Judge notes
 
 In runs 3 and 4 the judge failed three summaries that were faithful:

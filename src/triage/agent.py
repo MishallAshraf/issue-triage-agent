@@ -42,7 +42,7 @@ For the issue you are given:
 
 Write tools (apply_labels, mark_duplicate, post_comment) need a human's approval and may be rejected. If one is rejected, don't retry it; continue with the rest.
 
-Finish with a short summary of what you did. Only mention actions whose tool result says they succeeded."""
+Finish with a short summary of what you did. Only mention actions whose tool result says they succeeded. If the duplicate check blocked a mark_duplicate, say so: name the issue you proposed and that the duplicate check judged them different. Don't present that as your own decision."""
 
 
 TOP_CANDIDATES = 5  # search results the agent must open before it decides: hybrid search put every known original in the top 5
@@ -59,6 +59,8 @@ class TriageState(TypedDict):
 
 
 CHECK_FAILED = "Not run: the duplicate check judged these to be different problems."
+CHECK_FAILED_NOTE = ("In your summary, say that the duplicate check blocked this proposal; "
+                     "don't present it as your own decision.")
 
 LABEL_NUDGE = ("You haven't called apply_labels yet. Every issue should get labels, duplicates too. "
                "If existing labels fit this issue, apply them now. If none fit, say so in your summary.")
@@ -151,7 +153,8 @@ def build_graph(ws: Workspace, llm: BaseChatModel, max_steps: int | None = None,
         out = []
         for tc in state["messages"][-1].tool_calls:
             if state["decisions"].get(tc["id"]) == "check_failed":
-                content = f"{CHECK_FAILED} mark_duplicate was NOT run. Reason: {state['checks'][tc['id']]}"
+                content = (f"{CHECK_FAILED} mark_duplicate was NOT run. Reason: {state['checks'][tc['id']]} "
+                           f"{CHECK_FAILED_NOTE}")
             elif tc["name"] in WRITE_TOOLS and state["decisions"].get(tc["id"]) != "approve":
                 content = f"Rejected by the human reviewer. {tc['name']} was NOT run."
             elif tc["name"] not in tools:
