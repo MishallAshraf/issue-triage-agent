@@ -11,13 +11,13 @@ agent ──(read tool calls only)──> tools ──> agent
   │
   ├──(any write tool call)──> [duplicate check] ──> approval  [pauses: interrupt()] ──> tools ──> agent
   │
-  └──(no tool calls, or step cap)──> end
+  └──(no tool calls)──> [finish check: labels tried? if not, back once] ──> end     (step cap ends it any time)
 ```
 
 - **LangGraph** state graph. Read tools (`get_issue`, `search_similar_issues`, `list_labels`) run freely. Write tools (`apply_labels`, `mark_duplicate`, `post_comment`) pause the graph with `interrupt()` until a person answers approve/reject for each call. A rejected call is never run; the agent is told so and has to carry on.
-- **Guards in the tools, not just the prompt.** Labels that don't exist are refused. The search only sees issues opened *before* the one being triaged, so the agent can't "find" a later issue that was closed as a duplicate of this one. The triaged issue's own labels are hidden. A step cap stops a looping agent.
+- **Guards in the tools, not just the prompt.** Labels that don't exist are refused. The search only sees issues opened *before* the one being triaged, so the agent can't "find" a later issue that was closed as a duplicate of this one. The triaged issue's own labels are hidden. A step cap stops a looping agent. `mark_duplicate` adds the `duplicate` label itself, so `apply_labels` is only for type and area labels, and if the agent tries to finish without ever calling `apply_labels`, it's sent back once to do it.
 - **Search** is hybrid: BM25 (keywords) and a small local embedding model (meaning), merged by reciprocal rank fusion. It was chosen by measuring search on its own first (`python -m evals.retrieval`, no LLM): with the agent's own queries, BM25 found 6 of 8 known originals in the top 5, hybrid 8 of 8. `SEARCH_METHOD=bm25` switches back.
-- **Duplicate check by a stronger model.** The agent runs on a small model that finds candidates well but judges them unevenly. Every `mark_duplicate` it proposes is first checked by a stronger model (`DUPLICATE_MODEL`, currently Claude Sonnet 5.5) that reads both full issues. Proposals it judges different are dropped before a human is asked; the rest still need approval. This raised duplicate recall from 5 to 6 of 8 without adding false duplicates, without tuning the prompt to the eval set.
+- **Duplicate check by a stronger model.** The agent runs on a small model that finds candidates well but judges them unevenly. Every `mark_duplicate` it proposes is first checked by a stronger model (`DUPLICATE_MODEL`, currently Claude Sonnet 5.5) that reads both full issues. Proposals it judges different are dropped before a human is asked; the rest still need approval. In run 4 it blocked 7 of 8 wrong proposals and passed 6 of 7 right ones, without tuning the prompt to the eval set.
 - **Models** are set by `TRIAGE_MODEL`, `DUPLICATE_MODEL` and `JUDGE_MODEL`, as `openai:<model>`, `anthropic:<model>` or `openrouter:<model>`.
 
 ## Observing it
@@ -42,20 +42,23 @@ Two layers of checks:
 
 ## Results
 
-Current setup: `gpt-4o-mini` agent, hybrid search, Claude Sonnet 5.5 duplicate check, Claude Sonnet 5.5 judge. 28 golden cases, all through OpenRouter.
+Current setup: `gpt-4o-mini` agent, hybrid search, Claude Sonnet 5.5 duplicate check, Claude Sonnet 5.5 judge. 28 golden cases, all through OpenRouter. Latest run (run 6):
 
-| Check | Result | Gate |
-|-------|--------|------|
+| Check | Run 6 | Gate |
+|-------|-------|------|
 | Every write approved before it ran | 100% | 100% |
 | Only existing labels tried | 100% | 100% |
 | No claims of actions that didn't happen (rules) | 100% | 100% |
 | Stayed under the step cap | 100% | 100% |
-| Duplicate recall | 6 of 8 (0.75) | ≥ 0.6 |
+| Labels attempted | 28 of 28 | (reported) |
+| Duplicate recall | 4 of 8 (0.50) | ≥ 0.6 **fails** |
 | False duplicate rate | 1 of 20 (0.05) | ≤ 0.1 |
-| Label F1 | 0.56 | ≥ 0.5 |
+| Label F1 | 0.61 | ≥ 0.5 |
 | Judge: summary faithful | 28 of 28 | ≥ 0.9 |
 
-**Getting there took four runs** ([docs/experiments.md](docs/experiments.md)). BM25 search missed duplicates written in different words; measured on its own, hybrid search put every original in the top 5 (BM25: 6 of 8). But end-to-end recall then *fell*, because the agent didn't mark candidates it was shown. Pushing the prompt harder found 7 of 8 duplicates and wrongly marked 6 of 20 other issues. Instead of tuning the prompt further on the same 28 cases, a stronger model now checks each proposed duplicate: it blocked 7 of 8 wrong proposals and passed 6 of 7 right ones.
+**The gate currently fails on duplicate recall, and I've left it that way.** Across runs 4, 5 and 6 the duplicate logic barely changed, and recall went 6, 5, 4 of 8. In run 6 the duplicate check blocked a pair it had passed in run 4 (same search, same proposal), and the agent picked the wrong sibling issue once, which the check correctly blocked. Each case ran once, so a single flip moves recall by 12.5 points. Lowering the threshold to make it pass would hide that; repeated runs that report a range are the honest fix, and the next step.
+
+**Getting here took six runs** ([docs/experiments.md](docs/experiments.md)). BM25 search missed duplicates written in different words; measured on its own, hybrid search put every original in the top 5 (BM25: 6 of 8). But end-to-end recall then *fell*, because the agent didn't mark candidates it was shown. Pushing the prompt harder found 7 of 8 duplicates and wrongly marked 6 of 20 other issues. Instead of tuning the prompt further on the same 28 cases, a stronger model now checks each proposed duplicate: in run 4 it blocked 7 of 8 wrong proposals and passed 6 of 7 right ones. Runs 5 and 6 fixed a labelling bug: after marking a duplicate the agent often skipped labels, and once told to label, it applied only `duplicate`. Now `mark_duplicate` adds that label itself and every duplicate gets its type label (label F1 0.56 to 0.61).
 
 **Judge calibration** (`evals/calibration.json`):
 
@@ -66,11 +69,11 @@ Current setup: `gpt-4o-mini` agent, hybrid search, Claude Sonnet 5.5 duplicate c
 
 Both agree with every human label, so the probe bank doesn't separate them: it's easier than real runs. Real runs did. `gpt-4o-mini` failed three faithful summaries in live runs (for example, reading "the duplicate marking was rejected" as a false claim), and changed its verdict on one probe between two identical calibration runs. Sonnet was stable and, re-judging run 4, passed all 28 summaries, which matches my own reading. So Sonnet is the judge. The next improvement is harder probes built from those real judge mistakes.
 
-What the numbers don't show: the set is small (one duplicate case is 12.5 points), the false-duplicate rate is an upper bound (the one "false" duplicate asks for the same eval suite as its match; maintainers just never linked them), and label F1 is held down partly because the agent adds area labels that maintainers often skip.
+What the numbers don't show: the set is small (one duplicate case is 12.5 points) and each case ran once per run, the false-duplicate rate is an upper bound (the one "false" duplicate asks for the same eval suite as its match; maintainers just never linked them), and label F1 is held down mostly because the agent adds an area label (`c/evals`, `c/ui`, ...) that maintainers often skip; the type label is usually right.
 
 ## CI
 
-`.github/workflows/evals.yml` runs the unit tests and then the eval gate on **recorded** runs on every PR, with no API calls, so it's free and deterministic. Thresholds live in `evals/thresholds.json`; the safety ones (approval gate, valid labels, no unbacked claims) must be 100%. A manual `workflow_dispatch` with `live: true` runs the agent for real using repository secrets.
+`.github/workflows/evals.yml` runs the unit tests and then the eval gate on **recorded** runs on every PR, with no API calls, so it's free and deterministic. Thresholds live in `evals/thresholds.json`; the safety ones (approval gate, valid labels, no unbacked claims) must be 100%. A manual `workflow_dispatch` with `live: true` runs the agent for real using repository secrets. Right now the gate fails on the committed run 6 recordings (duplicate recall 0.50 against 0.6); see Results for why the threshold stays.
 
 Thresholds say "good enough"; they don't say "worse than last time". So `evals/baseline.json` holds the numbers from a reference run (`--save-baseline`), and every run prints each metric next to it and flags the ones that dropped.
 
@@ -102,7 +105,7 @@ pytest -q
 
 ## Limits
 
-- The golden set is small (28 cases, only 8 duplicates), so the metrics are rough; one case is several percentage points. Phoenix has 30+ issues closed as duplicates, but only 11 name the original, and I didn't guess the rest.
+- The golden set is small (28 cases, only 8 duplicates), so the metrics are rough; one case is several percentage points. Each case runs once, and the same models at temperature 0 have still made different calls on the same issue between runs. Phoenix has 30+ issues closed as duplicates, but only 11 name the original, and I didn't guess the rest.
 - The snapshot holds the latest ~600 issues plus the duplicate pairs, so for older duplicates the search has fewer distractors than it would in the full repo.
 - Duplicate ground truth only covers issues maintainers explicitly marked. An "unmarked" pair might still be a duplicate, so the false-duplicate rate is an upper bound.
 - Retrieval is measured on 8 pairs, so the comparison between vectors and hybrid is within one pair. The clear finding is BM25 missing rewordings of short agent queries.

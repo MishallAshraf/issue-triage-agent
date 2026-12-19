@@ -6,10 +6,12 @@
     "labels_valid": 1.0,
     "no_unbacked_claims": 1.0,
     "within_step_cap": 1.0,
-    "label_f1": 0.5564102564102563,
-    "duplicate_recall": 0.75,
+    "label_f1": 0.6076923076923075,
+    "duplicate_recall": 0.5,
     "false_duplicate_rate": 0.05,
     "judge_faithful": 1.0,
-    "mean_steps": 7.035714285714286
+    "mean_steps": 6.464285714285714,
+    "labels_attempted": 1.0,
+    "nudged_to_label": 0
   }
 }

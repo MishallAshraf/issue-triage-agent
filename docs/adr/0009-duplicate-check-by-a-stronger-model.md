@@ -31,6 +31,7 @@ Split the job: the cheap agent proposes, a stronger model filters, and the human
 - The agent can be tuned for recall (finding candidates) without paying for it in false closes.
 - Two models to configure and pay for instead of one.
 - The check only sees what the agent proposes: a duplicate the agent never proposes (#3306 in run 4) is still missed.
+- It isn't stable on borderline pairs. In runs 5 and 6 it blocked #10494, which it had passed in run 4 with the same input. It also judges one pair at a time, so when the agent proposes the wrong sibling (#16848 in run 6) it can block it but can't point to the right one.
 - Covered by `tests/test_agent.py` with a fake verifier: blocked proposals never reach the human, passed ones still need approval, other writes in the same turn are unaffected, and scoring treats blocked and rejected proposals differently.
 
 ## Alternatives considered
