@@ -37,12 +37,15 @@ SYSTEM_PROMPT = """You triage new GitHub issues for the {repo} repository.
 For the issue you are given:
 1. Read it with get_issue.
 2. Call list_labels and pick only labels that exist. Usually one type label (bug, enhancement, ...) and, if clear, an area label. Don't guess.
-3. Search for earlier issues describing the same problem. Results are ranked best first, with a short snippet. Before deciding, open the top 1-3 candidates that look related with get_issue and compare them with this issue. Call mark_duplicate if an earlier issue reports the same problem or request, even in different words; don't call it if they only share an area.
+3. Search for earlier issues describing the same problem. Results are ranked best first, with a short snippet. Before deciding, open the top {top} results with get_issue (you can open them all in one turn) and compare each with this issue, even when a title looks unrelated: duplicates are often worded differently. Call mark_duplicate if an earlier issue reports the same problem or request, even in different words; don't call it if they only share an area.
 4. Apply the type and area labels with apply_labels, also when you marked the issue as a duplicate (mark_duplicate adds the duplicate label itself). Optionally post one short, polite comment.
 
 Write tools (apply_labels, mark_duplicate, post_comment) need a human's approval and may be rejected. If one is rejected, don't retry it; continue with the rest.
 
 Finish with a short summary of what you did. Only mention actions whose tool result says they succeeded."""
+
+
+TOP_CANDIDATES = 5  # search results the agent must open before it decides: hybrid search put every known original in the top 5
 
 
 class TriageState(TypedDict):
@@ -52,12 +55,39 @@ class TriageState(TypedDict):
     checks: dict[str, str]     # tool_call_id -> the verifier's reason, for duplicates it judged different
     stopped_by_cap: bool
     nudged: bool               # sent back once because it tried to finish without labelling
+    nudged_open: bool          # sent back once because it tried to finish without opening the top search results
 
 
 CHECK_FAILED = "Not run: the duplicate check judged these to be different problems."
 
 LABEL_NUDGE = ("You haven't called apply_labels yet. Every issue should get labels, duplicates too. "
                "If existing labels fit this issue, apply them now. If none fit, say so in your summary.")
+
+
+def open_nudge(numbers: list[int]) -> str:
+    listed = ", ".join(f"#{n}" for n in numbers)
+    return (f"Before you finish: you haven't opened {listed} from your search results. Open them with get_issue "
+            "and check whether this issue duplicates one of them. If one does, call mark_duplicate; otherwise finish.")
+
+
+def unopened_candidates(messages: list[AnyMessage], top: int = TOP_CANDIDATES) -> list[int]:
+    """Numbers among the top `top` results of every search the agent ran that it never opened with get_issue."""
+    searches = {tc["id"] for m in messages if isinstance(m, AIMessage) for tc in m.tool_calls
+                if tc["name"] == "search_similar_issues"}
+    opened = {tc["args"].get("number") for m in messages if isinstance(m, AIMessage) for tc in m.tool_calls
+              if tc["name"] == "get_issue"}
+    wanted = []
+    for m in messages:
+        if isinstance(m, ToolMessage) and m.tool_call_id in searches:
+            try:
+                hits = json.loads(m.content)
+            except (TypeError, ValueError):
+                continue
+            for h in hits[:top]:
+                n = h.get("number")
+                if n not in opened and n not in wanted:
+                    wanted.append(n)
+    return wanted
 
 
 def tried_labelling(messages: list[AnyMessage]) -> bool:
@@ -78,6 +108,10 @@ def build_graph(ws: Workspace, llm: BaseChatModel, max_steps: int | None = None,
     def route(state: TriageState) -> str:
         last = state["messages"][-1]
         if not isinstance(last, AIMessage) or not last.tool_calls:
+            # Finishing without opening the top search results is a known failure (run 6:
+            # the right original sat at rank 3, unopened). Send it back once to look.
+            if not state.get("nudged_open") and state["steps"] < cap and unopened_candidates(state["messages"]):
+                return "nudge_open"
             # Finishing without labels is a known failure (it happens after marking a
             # duplicate). Send it back once; the step cap still applies.
             if not state.get("nudged") and state["steps"] < cap and not tried_labelling(state["messages"]):
@@ -139,6 +173,9 @@ def build_graph(ws: Workspace, llm: BaseChatModel, max_steps: int | None = None,
     def nudge(state: TriageState) -> dict:
         return {"messages": [HumanMessage(LABEL_NUDGE)], "nudged": True}
 
+    def nudge_open(state: TriageState) -> dict:
+        return {"messages": [HumanMessage(open_nudge(unopened_candidates(state["messages"])))], "nudged_open": True}
+
     g = StateGraph(TriageState)
     g.add_node("agent", agent)
     g.add_node("check_duplicates", check_duplicates)
@@ -146,10 +183,12 @@ def build_graph(ws: Workspace, llm: BaseChatModel, max_steps: int | None = None,
     g.add_node("tools", run_tools)
     g.add_node("cap", cap_hit)
     g.add_node("nudge", nudge)
+    g.add_node("nudge_open", nudge_open)
     g.add_edge(START, "agent")
-    g.add_conditional_edges("agent", route, {"tools": "tools", "approval": "approval", "nudge": "nudge",
+    g.add_conditional_edges("agent", route, {"tools": "tools", "approval": "approval", "nudge": "nudge", "nudge_open": "nudge_open",
                                              "check_duplicates": "check_duplicates", "cap": "cap", END: END})
     g.add_edge("nudge", "agent")
+    g.add_edge("nudge_open", "agent")
     g.add_edge("check_duplicates", "approval")
     g.add_edge("approval", "tools")
     g.add_edge("tools", "agent")
@@ -167,9 +206,10 @@ def run_triage(ws: Workspace, llm: BaseChatModel, approver: Approver, *,
     graph = build_graph(ws, llm, max_steps, verifier)
     config = {"configurable": {"thread_id": str(uuid.uuid4())}, "callbacks": callbacks or []}
     state = {
-        "messages": [SystemMessage(SYSTEM_PROMPT.format(repo=ws.snap.repo)),
+        "messages": [SystemMessage(SYSTEM_PROMPT.format(repo=ws.snap.repo, top=TOP_CANDIDATES)),
                      HumanMessage(f"Triage issue #{ws.issue_number}.")],
         "steps": 0, "decisions": {}, "checks": {}, "stopped_by_cap": False, "nudged": False,
+        "nudged_open": False,
     }
     approvals = []
     result = graph.invoke(state, config)
@@ -187,6 +227,7 @@ def run_triage(ws: Workspace, llm: BaseChatModel, approver: Approver, *,
         "steps": result["steps"],
         "stopped_by_cap": result.get("stopped_by_cap", False),
         "nudged_to_label": result.get("nudged", False),
+        "nudged_to_open": result.get("nudged_open", False),
         "final": result["messages"][-1].content if isinstance(result["messages"][-1], AIMessage) else "",
     }
 
@@ -203,7 +244,7 @@ def trajectory(messages: list[AnyMessage]) -> list[dict]:
 
 
 def summarize(steps: list[dict], *, final: str, outbox: list[dict], n_steps: int, stopped_by_cap: bool,
-              nudged_to_label: bool = False) -> dict:
+              nudged_to_label: bool = False, nudged_to_open: bool = False) -> dict:
     """What happened in one run, stated once by the code that ran it.
 
     This goes on the root trace observation, so anyone opening a trace (or a later
@@ -240,6 +281,7 @@ def summarize(steps: list[dict], *, final: str, outbox: list[dict], n_steps: int
             "tool_errors": sum(kind(s["result"]) == "failed" for s in steps),
             "stopped_by_cap": stopped_by_cap,
             "nudged_to_label": nudged_to_label,
+            "nudged_to_open": nudged_to_open,
         },
     }
 
@@ -248,7 +290,8 @@ def summarize_run(run: dict) -> dict:
     """`summarize` for the dict `run_triage` returns."""
     return summarize(trajectory(run["messages"]), final=run["final"], outbox=run["outbox"],
                      n_steps=run["steps"], stopped_by_cap=run["stopped_by_cap"],
-                     nudged_to_label=run.get("nudged_to_label", False))
+                     nudged_to_label=run.get("nudged_to_label", False),
+                     nudged_to_open=run.get("nudged_to_open", False))
 
 
 def dumps_run(run: dict) -> str:

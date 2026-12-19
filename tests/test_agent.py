@@ -159,3 +159,89 @@ def test_no_nudge_once_the_step_cap_is_reached(ws):
     script = [AIMessage("", tool_calls=[call("get_issue", {"number": 12}, "r1")]), AIMessage("Done.")]
     run = run_triage(ws, ScriptedModel(script=script), lambda p: "approve", max_steps=2)
     assert not run["nudged_to_label"] and run["steps"] == 2
+
+
+# --- opening the top search results before deciding ---
+
+from triage.agent import TOP_CANDIDATES, unopened_candidates
+from triage.verify import RUBRIC, _show
+
+
+def test_finishing_without_opening_search_results_gets_one_nudge(ws):
+    script = [
+        AIMessage("", tool_calls=[call("search_similar_issues", {"query": "traces page blank"}, "r1")]),
+        AIMessage("", tool_calls=[call("apply_labels", {"number": 12, "labels": ["bug"]}, "w1")]),
+        AIMessage("Labelled #12 as bug."),
+        AIMessage("", tool_calls=[call("get_issue", {"number": 10}, "r2"), call("get_issue", {"number": 11}, "r3")]),
+        AIMessage("", tool_calls=[call("mark_duplicate", {"number": 12, "original": 10, "reason": "same"}, "w2")]),
+        AIMessage("Labelled #12 as bug and marked it a duplicate of #10."),
+    ]
+    run = run_triage(ws, ScriptedModel(script=script), lambda p: "approve")
+    assert run["nudged_to_open"]
+    tools = [s["tool"] for s in trajectory(run["messages"])]
+    assert tools == ["search_similar_issues", "apply_labels", "get_issue", "get_issue", "mark_duplicate"]
+
+
+def test_the_open_nudge_names_the_unopened_results_and_is_sent_once(ws):
+    script = [
+        AIMessage("", tool_calls=[call("search_similar_issues", {"query": "traces page blank"}, "r1"),
+                                  call("apply_labels", {"number": 12, "labels": ["bug"]}, "w1")]),
+        AIMessage("Done."),
+    ]
+    model = ScriptedModel(script=script)
+    run = run_triage(ws, model, lambda p: "approve")
+    nudges = [m.content for m in run["messages"] if m.type == "human" and "haven't opened" in m.content]
+    assert len(nudges) == 1 and "#10" in nudges[0]
+    assert run["final"] == "Done."
+
+
+def test_no_open_nudge_when_every_top_result_was_opened(ws):
+    script = [
+        AIMessage("", tool_calls=[call("search_similar_issues", {"query": "traces page blank"}, "r1")]),
+        AIMessage("", tool_calls=[call("get_issue", {"number": 10}, "r2"), call("get_issue", {"number": 11}, "r3"),
+                                  call("apply_labels", {"number": 12, "labels": ["bug"]}, "w1")]),
+        AIMessage("Labelled #12 as bug."),
+    ]
+    run = run_triage(ws, ScriptedModel(script=script), lambda p: "approve")
+    assert not run["nudged_to_open"]
+
+
+def test_only_the_top_results_must_be_opened():
+    from langchain_core.messages import ToolMessage
+    import json
+    hits = [{"rank": i, "number": 100 + i} for i in range(1, 8)]
+    msgs = [AIMessage("", tool_calls=[call("search_similar_issues", {"query": "q"}, "s1")]),
+            ToolMessage(content=json.dumps(hits), tool_call_id="s1"),
+            AIMessage("", tool_calls=[call("get_issue", {"number": 101}, "g1")])]
+    assert unopened_candidates(msgs) == [100 + i for i in range(2, TOP_CANDIDATES + 1)]
+
+
+# --- the duplicate check's rule ---
+
+def test_rubric_counts_umbrella_issues_and_does_not_block_on_an_empty_body():
+    assert "umbrella" in RUBRIC and "missing body is not by itself a reason" in RUBRIC
+    assert "different package, language" in RUBRIC
+
+
+def test_the_check_sees_labels_and_marks_an_empty_body(snap):
+    from triage.data import Issue
+    empty = Issue(9, "[ui] contextual help", "", ["c/ui"], "closed", "2026-01-01T00:00:00Z")
+    text = _show("EARLIER ISSUE", empty, with_labels=True)
+    assert "Labels: c/ui" in text and "(no body)" in text
+
+
+def test_the_check_never_sees_the_new_issues_own_labels(snap):
+    from triage.verify import DuplicateVerifier
+    seen = []
+
+    class Capture:
+        def with_structured_output(self, *a, **k):
+            return self
+
+        def invoke(self, msgs):
+            seen.append(msgs[1][1])
+            return DuplicateVerdict(reasoning="x", duplicate=True)
+
+    DuplicateVerifier(Capture())(snap.issues[12], snap.issues[10])
+    new_part, earlier_part = seen[0].split("---")
+    assert "Labels:" not in new_part and "Labels: bug" in earlier_part

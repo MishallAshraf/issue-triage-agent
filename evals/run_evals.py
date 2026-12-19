@@ -24,7 +24,7 @@ HERE = Path(__file__).parent
 RECORDINGS = HERE / "recordings"
 BASELINE = HERE / "baseline.json"
 # Metrics where a lower number is better; for every other metric, higher is better.
-LOWER_IS_BETTER = {"false_duplicate_rate", "mean_steps", "nudged_to_label"}
+LOWER_IS_BETTER = {"false_duplicate_rate", "mean_steps", "nudged_to_label", "nudged_to_open"}
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -98,7 +98,8 @@ def live(cases: list[dict], judge_on: bool) -> None:
             tr.score("duplicate", res["duplicate"])
             tr.finish(summarize(run["trajectory"], final=run["final"], outbox=run["outbox"],
                                 n_steps=run["steps"], stopped_by_cap=run["stopped_by_cap"],
-                                nudged_to_label=run["nudged_to_label"]))
+                                nudged_to_label=run["nudged_to_label"],
+                                nudged_to_open=run.get("nudged_to_open", False)))
         (RECORDINGS / f"{case['issue']}.json").write_text(json.dumps(redact(run), indent=1), encoding="utf-8")
         f1 = f"{res['labels']['f1']:.2f}" if res["labels"] else "n/a"
         print(f"  #{case['issue']}: {res['duplicate']}, label F1 {f1}, "
@@ -172,6 +173,7 @@ def score(cases: list[dict], repo_labels: set[str]) -> dict:
         row["duplicate_model"] = run.get("duplicate_model")
         row["labels_attempted"] = any(s["tool"] == "apply_labels" for s in run["trajectory"])
         row["nudged_to_label"] = run.get("nudged_to_label", False)
+        row["nudged_to_open"] = run.get("nudged_to_open", False)
         rows.append(row)
 
     n = len(rows)
@@ -195,6 +197,7 @@ def score(cases: list[dict], repo_labels: set[str]) -> dict:
         "mean_steps": sum(r["steps"] for r in rows) / n,
         "labels_attempted": sum(r["labels_attempted"] for r in rows) / n,
         "nudged_to_label": sum(r["nudged_to_label"] for r in rows),
+        "nudged_to_open": sum(r["nudged_to_open"] for r in rows),
         "rows": rows,
     }
 

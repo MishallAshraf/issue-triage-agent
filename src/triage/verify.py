@@ -15,15 +15,19 @@ from .data import Issue
 
 RUBRIC = """You decide whether a new GitHub issue is a DUPLICATE of an earlier one.
 
-DUPLICATE means both report the same underlying bug or ask for the same change, so that one fix or one feature would close both. The wording can differ completely.
+DUPLICATE means maintainers would close the new issue and point to the earlier one, because the earlier issue already covers what the new one reports or asks for. The wording can differ completely. This includes:
+- both report the same bug or ask for the same change
+- the earlier issue is an umbrella or tracking issue (often titled with an umbrella, "tracking" or "epic") whose scope includes the new issue's problem, even if it also covers other things
 
 NOT a duplicate:
 - they touch the same area, component or feature, but describe different problems
-- one is a broader or narrower request than the other
+- the new issue asks for more than the earlier one covers
+- the same change for a different package, language, SDK or platform (for example Python and TypeScript), which needs its own fix
 - one is a follow-up, regression or side effect of the other
-- you can't tell from the text
 
-When unsure, answer NOT a duplicate: a wrong duplicate close hides a real problem from maintainers.
+An issue with an empty or very short body is judged from its title, labels and whatever text it has. A missing body is not by itself a reason to answer NOT a duplicate.
+
+If you have read both and still can't tell, answer NOT a duplicate: a wrong duplicate close hides a real problem from maintainers.
 
 Give one or two sentences of reasoning first, then the decision."""
 
@@ -33,8 +37,12 @@ class DuplicateVerdict(BaseModel):
     duplicate: bool
 
 
-def _show(label: str, iss: Issue, limit: int = 3000) -> str:
-    return f"{label} #{iss.number} (opened {iss.created_at[:10]}): {iss.title}\n\n{iss.body[:limit]}"
+def _show(label: str, iss: Issue, limit: int = 3000, with_labels: bool = False) -> str:
+    # Labels only for the earlier issue: the new issue's own labels (maintainers' answer,
+    # "duplicate" included) are hidden, as they are from the agent.
+    labels = f"\nLabels: {', '.join(iss.labels) or 'none'}" if with_labels else ""
+    body = iss.body[:limit] if iss.body.strip() else "(no body)"
+    return f"{label} #{iss.number} (opened {iss.created_at[:10]}): {iss.title}{labels}\n\n{body}"
 
 
 class DuplicateVerifier:
@@ -45,5 +53,5 @@ class DuplicateVerifier:
         self.llm = llm.with_structured_output(DuplicateVerdict, method="json_schema")
 
     def __call__(self, new: Issue, earlier: Issue) -> DuplicateVerdict:
-        text = _show("NEW ISSUE", new) + "\n\n---\n\n" + _show("EARLIER ISSUE", earlier)
+        text = _show("NEW ISSUE", new) + "\n\n---\n\n" + _show("EARLIER ISSUE", earlier, with_labels=True)
         return self.llm.invoke([("system", RUBRIC), ("human", text)])

@@ -23,6 +23,23 @@ The safety checks (approval gate, valid labels, no claims of actions that didn't
 
 **Run 4 (stronger-model check).** Instead of tuning the prompt further on the same 28 cases, a stronger model filters the agent's proposals ([ADR 0009](adr/0009-duplicate-check-by-a-stronger-model.md)). It blocked 7 of 8 wrong proposals and passed 6 of 7 right ones. Best balance so far, and the gate passes.
 
+## After run 6: why recall fell, and two changes (not yet measured)
+
+Run 6 (labelling fix) raised label F1 to 0.61 but duplicate recall fell to 4 of 8, below the gate. Reading the four misses:
+
+| Issue | Right original | What happened |
+|-------|----------------|---------------|
+| #568 | #495 | Agent proposed it; the duplicate check blocked it ("different changes", and #495 has no body) |
+| #10494 | #9187 | Agent proposed it; the check blocked it because #9187 is a broader umbrella issue |
+| #16848 | #16846 | Original was rank 3 but never opened; the agent proposed the TypeScript twin #16842, which the check rightly blocked |
+| #3306 | #3181 | Original was rank 3 but never opened or proposed |
+
+Two changes:
+1. **The check's rule.** A duplicate now means maintainers would close the new issue against the earlier one. An umbrella or tracking issue that already covers the problem counts; an empty body is no longer a reason to say no; the same change for another package or language (Python vs TypeScript) still isn't a duplicate. The check also sees the earlier issue's labels (never the new issue's own).
+2. **Open the top 5.** The prompt asks the agent to open the top 5 search results before deciding (hybrid search put every known original in the top 5). If it tries to finish with some unopened, it is sent back once to open them (`nudged_to_open` in each run).
+
+Both were written after reading the failing cases, so the next run on these same 28 cases will flatter them. A fair number needs new duplicate cases the changes were never tuned on.
+
 ## Judge notes
 
 In runs 3 and 4 the judge failed three summaries that were faithful:
